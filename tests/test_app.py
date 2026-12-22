@@ -2,12 +2,15 @@ import os
 import tempfile
 import unittest
 
+ADMIN_CODE = "test-admin-code"
+
 
 class CashierTestCase(unittest.TestCase):
     def setUp(self):
         self.db_file = tempfile.NamedTemporaryFile(delete=False)
         self.db_file.close()
         os.environ["CASHIER_DB"] = self.db_file.name
+        os.environ["CASHIER_ADMIN_CODE"] = ADMIN_CODE
         import app
 
         app.app.config.update(TESTING=True, DATABASE=self.db_file.name)
@@ -15,7 +18,7 @@ class CashierTestCase(unittest.TestCase):
             app.init_db()
             app.seed_users()
         self.app = app.app.test_client()
-        self.app.post("/login", data={"name": "زيد", "code": "1"})
+        self.app.post("/login", data={"name": "زيد", "code": ADMIN_CODE})
 
     def tearDown(self):
         os.unlink(self.db_file.name)
@@ -77,11 +80,85 @@ class CashierTestCase(unittest.TestCase):
         self.assertTrue(login.headers["Location"].endswith("/"))
         self.assertEqual(self.app.get("/products").status_code, 302)
         self.app.post("/logout")
-        self.app.post("/login", data={"name": "زيد", "code": "1"})
+        self.app.post("/login", data={"name": "زيد", "code": ADMIN_CODE})
         self.app.post(f"/users/{user_id}/permissions", data={"screen_id": [1, products_screen]})
         self.app.post("/logout")
         self.app.post("/login", data={"name": "أحمد", "code": "22"})
         self.assertEqual(self.app.get("/products").status_code, 200)
+
+    def screen_id(self, key):
+        import app
+
+        with self.app.application.app_context():
+            return app.get_db().execute("SELECT id FROM screens WHERE key=?", (key,)).fetchone()["id"]
+
+    def permissions_of(self, name):
+        import app
+
+        with self.app.application.app_context():
+            rows = app.get_db().execute(
+                "SELECT screens.key FROM screens JOIN user_screens ON user_screens.screen_id=screens.id "
+                "JOIN users ON users.id=user_screens.user_id WHERE users.name=?",
+                (name,),
+            ).fetchall()
+            return {row["key"] for row in rows}
+
+    def user_id(self, name):
+        import app
+
+        with self.app.application.app_context():
+            row = app.get_db().execute("SELECT id FROM users WHERE name=?", (name,)).fetchone()
+            return row["id"] if row else None
+
+    def login_as_employee(self, *screens):
+        self.app.post(
+            "/users/add",
+            data={"name": "موظف", "code": "33", "screen_id": [self.screen_id(key) for key in screens]},
+        )
+        self.app.post("/logout")
+        self.app.post("/login", data={"name": "موظف", "code": "33"})
+
+    def test_employee_cannot_change_users_or_products(self):
+        self.login_as_employee("dashboard")
+        self.app.post("/users/add", data={"name": "متسلل", "code": "9", "screen_id": self.screen_id("users")})
+        self.assertIsNone(self.user_id("متسلل"))
+        self.app.post(f"/users/{self.user_id('موظف')}/permissions", data={"screen_id": self.screen_id("users")})
+        self.assertEqual(self.permissions_of("موظف"), {"dashboard"})
+        self.app.post(
+            "/products/add",
+            data={"name": "ممنوع", "category": "اختبار", "price": "1", "stock": "1", "sku": "X-1"},
+        )
+        with self.app.application.app_context():
+            import app
+
+            self.assertIsNone(app.get_db().execute("SELECT id FROM products WHERE sku='X-1'").fetchone())
+
+    def test_user_manager_cannot_grant_screens_they_lack(self):
+        self.login_as_employee("users")
+        self.app.post(
+            f"/users/{self.user_id('موظف')}/permissions",
+            data={"screen_id": [self.screen_id("users"), self.screen_id("sales")]},
+        )
+        self.assertEqual(self.permissions_of("موظف"), {"users"})
+
+    def test_every_route_has_a_screen(self):
+        import app
+
+        for rule in app.app.url_map.iter_rules():
+            if rule.endpoint not in {"static", "login", "logout"}:
+                self.assertTrue(app.required_screens(rule.endpoint), rule.endpoint)
+
+    def test_admin_code_follows_environment(self):
+        import app
+
+        os.environ["CASHIER_ADMIN_CODE"] = "rotated-code"
+        with self.app.application.app_context():
+            app.seed_users()
+        self.app.post("/logout")
+        self.app.post("/login", data={"name": "زيد", "code": ADMIN_CODE})
+        self.assertTrue(self.app.get("/").headers["Location"].endswith("/login"))
+        self.app.post("/login", data={"name": "زيد", "code": "rotated-code"})
+        self.assertEqual(self.app.get("/").status_code, 200)
 
     def test_credit_sale_records_customer_and_debt(self):
         self.app.post(

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import os
+import secrets
 import sqlite3
 from datetime import datetime
 from pathlib import Path
@@ -15,11 +16,11 @@ DATABASE = Path(os.environ.get("CASHIER_DB", default_database))
 app = Flask(__name__)
 app.config.update(
     DATABASE=str(DATABASE),
-    SECRET_KEY=os.environ.get("CASHIER_SECRET", "cashier-development-key"),
+    # بدون CASHIER_SECRET يتولد مفتاح عشوائي، فتنتهي الجلسات عند كل إعادة تشغيل.
+    SECRET_KEY=os.environ.get("CASHIER_SECRET") or secrets.token_hex(32),
 )
 
 LOGIN_NAME = "زيد"
-LOGIN_CODE = "1"
 SCREEN_DEFINITIONS = {
     "dashboard": {"name": "لوحة التحكم", "icon": "⌂", "endpoint": "dashboard", "order": 1},
     "products": {"name": "الأصناف والمخزون", "icon": "▦", "endpoint": "products", "order": 2},
@@ -29,22 +30,35 @@ SCREEN_DEFINITIONS = {
 }
 
 
+# كل مسار لا يحمل اسم واجهة يجب أن يُذكر هنا مع الواجهات التي تسمح به.
+ENDPOINT_SCREENS = {
+    "add_user": ("users",),
+    "update_permissions": ("users",),
+    "add_product": ("products",),
+    "edit_product": ("products",),
+    "delete_product": ("products",),
+    "checkout": ("dashboard",),
+    "sale_detail": ("sales", "customers"),
+    "customer_statement": ("customers",),
+}
+
+
+def required_screens(endpoint: str) -> tuple[str, ...]:
+    for key, screen in SCREEN_DEFINITIONS.items():
+        if screen["endpoint"] == endpoint:
+            return (key,)
+    return ENDPOINT_SCREENS.get(endpoint, ())
+
+
 @app.before_request
 def require_login():
     if request.endpoint in {"login", "static"}:
         return None
     if not session.get("logged_in"):
         return redirect(url_for("login"))
-    screen_key = next(
-        (key for key, screen in SCREEN_DEFINITIONS.items() if screen["endpoint"] == request.endpoint),
-        None,
-    )
-    if screen_key is None and request.endpoint:
-        screen_key = next(
-            (key for key in SCREEN_DEFINITIONS if request.endpoint.startswith(f"{key}_")),
-            None,
-        )
-    if screen_key and not has_screen_access(screen_key):
+    if request.endpoint is None or request.endpoint == "logout":
+        return None
+    if not any(has_screen_access(key) for key in required_screens(request.endpoint)):
         flash("لا تملك صلاحية الوصول إلى هذه الواجهة", "error")
         return redirect_to_allowed_screen()
     return None
@@ -134,15 +148,21 @@ def init_db() -> None:
 
 def seed_users() -> None:
     db = get_db()
-    admin = db.execute("SELECT id FROM users WHERE name=?", (LOGIN_NAME,)).fetchone()
+    admin_code = os.environ.get("CASHIER_ADMIN_CODE")
+    admin = db.execute("SELECT id, code_hash FROM users WHERE name=?", (LOGIN_NAME,)).fetchone()
     if admin is None:
+        if not admin_code:
+            admin_code = secrets.token_urlsafe(9)
+            print(f"CASHIER temporary admin code: {admin_code}", flush=True)
         cursor = db.execute(
             "INSERT INTO users (name, code_hash, is_admin) VALUES (?, ?, 1)",
-            (LOGIN_NAME, generate_password_hash(LOGIN_CODE)),
+            (LOGIN_NAME, generate_password_hash(admin_code)),
         )
         admin_id = cursor.lastrowid
     else:
         admin_id = admin["id"]
+        if admin_code and not check_password_hash(admin["code_hash"], admin_code):
+            db.execute("UPDATE users SET code_hash=? WHERE id=?", (generate_password_hash(admin_code), admin_id))
     screen_ids = db.execute("SELECT id FROM screens").fetchall()
     db.executemany(
         "INSERT OR IGNORE INTO user_screens (user_id, screen_id) VALUES (?, ?)",
@@ -265,7 +285,8 @@ def add_user():
     try:
         cursor = db.execute("INSERT INTO users (name, code_hash) VALUES (?, ?)", (name, generate_password_hash(code)))
         user_id = cursor.lastrowid
-        valid_ids = {str(row["id"]) for row in db.execute("SELECT id FROM screens WHERE active=1").fetchall()}
+        # لا يمنح أحد صلاحية لا يملكها هو.
+        valid_ids = {str(row["id"]) for row in get_allowed_screens()}
         db.executemany(
             "INSERT INTO user_screens (user_id, screen_id) VALUES (?, ?)",
             [(user_id, int(screen_id)) for screen_id in screen_ids if screen_id in valid_ids],
@@ -289,8 +310,12 @@ def update_permissions(user_id: int):
         flash("زيد لديه كل الصلاحيات دائمًا", "error")
         return redirect(url_for("users"))
     screen_ids = {int(value) for value in request.form.getlist("screen_id")}
-    valid_ids = {row["id"] for row in db.execute("SELECT id FROM screens WHERE active=1").fetchall()}
-    db.execute("DELETE FROM user_screens WHERE user_id=?", (user_id,))
+    # لا يمنح أحد أو يسحب صلاحية لا يملكها هو.
+    valid_ids = {row["id"] for row in get_allowed_screens()}
+    db.executemany(
+        "DELETE FROM user_screens WHERE user_id=? AND screen_id=?",
+        [(user_id, screen_id) for screen_id in valid_ids],
+    )
     db.executemany(
         "INSERT INTO user_screens (user_id, screen_id) VALUES (?, ?)",
         [(user_id, screen_id) for screen_id in screen_ids if screen_id in valid_ids],
